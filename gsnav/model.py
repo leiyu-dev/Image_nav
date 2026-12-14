@@ -30,7 +30,7 @@ class ImageEncoder(nn.Module):
 
 
 class TemporalActor(nn.Module):
-    def __init__(self, context=4, horizon=5, dim=128, layers=2, codebook=None):
+    def __init__(self, context=4, horizon=5, dim=128, layers=2, codebook=None, feasibility=False):
         super().__init__()
         if codebook is None:
             from .actions import codebook as make_codebook
@@ -47,6 +47,12 @@ class TemporalActor(nn.Module):
         self.actions = nn.Linear(dim, len(codebook))
         self.path = nn.Linear(dim, horizon*2)
         self.distance = nn.Linear(dim, 1)
+        if feasibility:
+            self.spec['feasibility'] = True
+            self.clearance = nn.Sequential(nn.Linear(2*dim, dim), nn.SiLU(), nn.Linear(dim, len(codebook)))
+
+    def feasible_logits(self, obs):
+        return self.clearance(torch.cat((obs[:, -1], obs.mean(dim=1)), dim=-1))
 
     def encode_history(self,rgbd_history):
         b,t,c,h,w=rgbd_history.shape
@@ -58,6 +64,8 @@ class TemporalActor(nn.Module):
         tokens=torch.cat((self.query.expand(b,-1,-1),obs,goal),1)+self.position
         latent=self.temporal(tokens)[:,0]
         logits=self.actions(latent)
+        if self.spec.get('feasibility'):
+            logits = logits + F.logsigmoid(self.feasible_logits(obs))
         rotate=(self.action_codebook[:,0]==0)&(self.action_codebook[:,1]!=0)
         drive=self.action_codebook[:,0]>0
         stop=(self.action_codebook==0).all(-1)

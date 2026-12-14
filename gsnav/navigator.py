@@ -14,6 +14,11 @@ class TemporalNavigator(ImageGoalNavigator):
         from ..configuration import rig, intrinsics
         super().__init__(scene_root, rig(config), config['robot'], {'backend': 'static'})
         self.config = config; self.renderer = renderer; self.K = intrinsics(config)
+        self.tracker.adaptive = config['gsnav'].get('adaptive_odometry', False)
+        self.shield = None
+        if config['gsnav'].get('closed_loop'):
+            from .safety import ActionShield
+            self.shield = ActionShield(self.map, self.robot, dict(config['gsnav']['safety'], contour_fallback=True))
         if config['gsnav'].get('localization',{}).get('gaussian_atlas',False):
             from .atlas import GaussianAtlas,HybridDatabase
             options=config['gsnav']['localization']
@@ -35,8 +40,77 @@ class TemporalNavigator(ImageGoalNavigator):
         self.turn_continuity=config['gsnav'].get('turn_continuity_log_weight',0.)
         self.stopping_radius=config['local_policy'].get('stopping_radius_m',self.robot['goal_radius_m'])
         self.last_key = None; self.last_command = np.zeros(2)
+        self.reset_review()
+
+    def reset_review(self):
+        self.review = None
+        self.recovery = None
+        self.applied = np.zeros(2)
+        self.terminal = None
+        if self.config['gsnav'].get('review'):
+            from .review import PoseReview
+            self.review = PoseReview(self.config, self.renderer)
+            self.events = self.review.events
+            if self.shield:
+                from .recovery import Relocalizer
+                self.recovery = Relocalizer(self)
+
+    def approach(self):
+        current = self.tracker.x
+        goal = self.goal.image_position_xy
+        if np.linalg.norm(current[:2] - goal) >= .8:
+            self.terminal = None
+            return
+        if self.terminal is not None:
+            return
+        offsets = np.arange(-.18, .181, .03)
+        points = np.stack(np.meshgrid(offsets, offsets), axis=-1).reshape(-1, 2)
+        distances = np.linalg.norm(points, axis=1)
+        for index in np.argsort(distances):
+            if distances[index] > .18:
+                break
+            target = goal + points[index]
+            delta = target - current[:2]
+            heading = np.arctan2(delta[1], delta[0])
+            if self.shield.pose_clear(np.r_[target, heading], self.shield.body_footprint):
+                self.terminal = target
+                self.guide.reset()
+                self.events['terminal'] += 1
+                return
+
+    def protected(self, velocities, probabilities, quantile):
+        state, review = self.tracker.x, self.review
+        goal = self.goal.image_position_xy
+        distance = np.linalg.norm(goal - state[:2])
+        if self.terminal is not None:
+            delta = self.terminal - state[:2]
+            aligned = np.cos(np.arctan2(delta[1], delta[0]) - state[2])
+            if np.linalg.norm(delta) < .35 and aligned > np.cos(np.deg2rad(25)):
+                probabilities = probabilities * np.where(velocities[:,0] > 0, 1., .01)
+        window = None
+        if review.source is not None and distance < .8:
+            window = (goal, self.stopping_radius, 2 - review.votes)
+        sigma = np.sqrt(np.trace(self.tracker.P[:2,:2]))
+        command, info = self.shield.select(
+            state, velocities, probabilities, review.velocity, applied_command=self.applied,
+            quantile=quantile, shadow=review.shadow, margin_extra=min(.06, .35*sigma), window=window)
+        if info['intervened']:
+            self.events['shield'] += 1
+            review.state = 'SHIELD'
+        if info.get('hold'):
+            self.events['window'] += 1
+            review.hold(self)
+        return command
+
+    def apply_image_pose(self, frame, estimate):
+        initialized = self.tracker.x is not None
+        result = super().apply_image_pose(frame, estimate)
+        if self.review and initialized:
+            self.review.start(self.tracker, frame, estimate, result[1])
+        return result
 
     def plan(self):
+        self.terminal = None
         if self.goal is None or self.tracker.x is None: raise ValueError('image goal / visual reference required')
         start=self.map.nearest(self.tracker.x[:2])
         component=self.components[tuple(self.map.cells(start))]
@@ -57,17 +131,32 @@ class TemporalNavigator(ImageGoalNavigator):
     def observe_rgbd(self, frame):
         from .camera import canonical_rgbd
         self.frame=frame
+        if self.review:
+            self.review.observe(self, frame)
         self.actor_rgb,self.actor_depth=canonical_rgbd(frame.rgb,frame.depth_m,frame.valid,frame.K,self.K,
             (self.config['camera']['width'],self.config['camera']['height']))
 
     def reference(self):
         if self.frame is None or self.follower is None or self.tracker.x is None: return np.zeros(2)
         stopping_radius=getattr(self,'stopping_radius',self.robot['goal_radius_m'])
-        if np.linalg.norm(self.tracker.x[:2]-self.goal.navigation_position_xy) <= stopping_radius:
+        if getattr(self, 'review', None):
+            if self.review.should_wait(self):
+                return np.zeros(2)
+        elif np.linalg.norm(self.tracker.x[:2]-self.goal.navigation_position_xy) <= stopping_radius:
             self.follower.completed = True
             return np.zeros(2)
         if self.last_key == self.frame.frame_id: return self.last_command.copy()
-        changed = self.guide.update(self.tracker.x[:2], self.goal.navigation_position_xy)
+        if getattr(self, 'shield', None):
+            self.approach()
+        if getattr(self, 'terminal', None) is not None:
+            changed = self.guide.target is None
+            if changed:
+                self.guide.target = self.terminal
+                self.guide.origin = self.tracker.x[:2].copy()
+                delta = self.terminal - self.guide.origin
+                self.guide.heading = np.arctan2(delta[1], delta[0])
+        else:
+            changed = self.guide.update(self.tracker.x[:2], self.goal.navigation_position_xy)
         if changed:
             from ..geometry import pose
             camera = self.config['camera']
@@ -86,7 +175,7 @@ class TemporalNavigator(ImageGoalNavigator):
         if prior is not None:
             from .guide import rank_actions
             probabilities=rank_actions(self.tracker.x,self.guide.target,
-                result['candidate_velocities'],probabilities,**prior)
+                result['candidate_velocities'],probabilities,adaptive=getattr(self, 'shield', None) is not None,**prior)
             quantile=None
         if prior is not None or continuity:
             # Penalize a sign flip when visual and route scores are close.
@@ -94,5 +183,8 @@ class TemporalNavigator(ImageGoalNavigator):
             if continuity and abs(previous_turn)>=.15:
                 reverses = velocities[:,1]*previous_turn < -.15*abs(previous_turn)
                 probabilities = probabilities*np.exp(-continuity*reverses)
-            self.last_command = velocities[choose(probabilities,quantile)]
+            if getattr(self, 'shield', None):
+                self.last_command = self.protected(velocities, probabilities, quantile)
+            else:
+                self.last_command = velocities[choose(probabilities,quantile)]
         return self.last_command.copy()

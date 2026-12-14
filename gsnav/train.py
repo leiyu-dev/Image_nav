@@ -97,6 +97,49 @@ class Replay:
                     action_distribution=self.distribution[ids])
 
 
+def transfer_loss(scores, labels):
+    change = scores - scores.flip(1)
+    anchored = labels.flip(1).clamp_min(1e-12).log() + change
+    return F.kl_div(anchored.log_softmax(-1), labels, reduction='batchmean') / 2
+
+
+class PairedReplay:
+    def __init__(self, path, data):
+        self.data = data
+        with np.load(path, allow_pickle=False) as pairs:
+            shards = [entry['sha256'] for manifest in data.manifests for entry in manifest['episodes']]
+            if pairs['shards'].tolist() != shards:
+                raise ValueError('paired targets must match the training shards in order')
+            self.ids, self.goals, self.labels, self.feasible = [
+                torch.as_tensor(pairs[key], device=data.rgb.device)
+                for key in ('ids', 'goals', 'labels', 'feasible')]
+
+    def objective(self, model, size, response):
+        device = self.ids.device
+        rows = torch.randint(len(self.ids), (size,), device=device)
+        frames = self.data.history[self.ids[rows]]
+        rgb = self.data.rgb[frames].float() / 255.
+        depth = self.data.depth[frames].float().unsqueeze(2) / 10000.
+        history = torch.cat((rgb, depth), 2)
+        features = model.encode_history(history)
+        loss = features.new_zeros(())
+        if model.spec.get('feasibility'):
+            feasible = self.feasible[rows].float()
+            penalty = F.binary_cross_entropy_with_logits(model.feasible_logits(features), feasible,
+                                                         weight=1. + 4. * (1. - feasible))
+            loss = loss + .4 * penalty
+        if response:
+            choices = 2 * torch.randint(2, (size, 2), device=device) + torch.arange(2, device=device)
+            goals = self.goals[rows[:, None], choices].flatten(0, 1).permute(0, 3, 1, 2).float() / 255.
+            out = model.condition(features.repeat_interleave(2, dim=0),
+                                  history[:, -1].repeat_interleave(2, dim=0), goals)
+            scores = out['action_logits'].float().reshape(size, 2, -1)
+            labels = self.labels[rows]
+            imitation = -(labels * scores.log_softmax(-1)).sum(-1).mean()
+            loss = loss + .5 * imitation + .5 * transfer_loss(scores, labels)
+        return loss
+
+
 def objective(model,batch,weights,*,multiview=True):
     features=model.encode_history(batch['history'])
     out=model.condition(features,batch['history'][:,-1],batch['goal'])
@@ -145,7 +188,14 @@ def main(argv=None):
     p.add_argument('--steps',type=int,default=10000);p.add_argument('--seed',type=int,default=71)
     p.add_argument('--batch-size',type=int);p.add_argument('--resume',type=Path)
     p.add_argument('--device',default='cuda');p.add_argument('--no-consistency',action='store_true')
+    p.add_argument('--pairs',type=Path)
+    p.add_argument('--feasibility',action='store_true')
+    p.add_argument('--response',action='store_true')
     args=p.parse_args(argv);config=load_config(args.config);options=config['gsnav']['training']
+    if bool(args.pairs) != (args.feasibility or args.response):
+        p.error('use --pairs with --feasibility and/or --response')
+    if args.feasibility:
+        config['gsnav']['model']['feasibility'] = True
     if (args.output/'last.pt').exists() and not args.resume:p.error('training exists; use --resume or a new output')
     if args.steps<1:p.error('positive steps required')
     torch.set_num_threads(1);random.seed(args.seed);np.random.seed(args.seed);torch.manual_seed(args.seed)
@@ -159,6 +209,7 @@ def main(argv=None):
     expected_book=codebook(data.robot,config['gsnav']['expert']['yaw_candidates'])
     if not np.array_equal(expected_book,data.codebook) or not np.array_equal(data.codebook,val.codebook):
         raise ValueError('configuration / train / validation action codebooks differ')
+    pairs = PairedReplay(args.pairs, data) if args.pairs else None
     model=TemporalActor(**config['gsnav']['model'],codebook=data.codebook.tolist()).to(args.device)
     optimizer=torch.optim.AdamW(model.parameters(),lr=options['learning_rate'],weight_decay=1e-4)
     start=0;best=float('inf')
@@ -168,6 +219,8 @@ def main(argv=None):
         if state['camera']!=data.camera or state['robot']!=data.robot:raise ValueError('embodiment mismatch')
         if state['validation_fingerprint']!=val.fingerprint:raise ValueError('validation split changed')
         if state['data_fingerprint']!=data.fingerprint:raise ValueError('training split changed')
+        if state['training_args'].get('response', 'False') != str(args.response):
+            raise ValueError('response objective changed')
         model.load_state_dict(state['model']);optimizer.load_state_dict(state['optimizer']);start=state['step']
         best=state['best_validation']
         torch.set_rng_state(state['torch_rng']);np.random.set_state(state['numpy_rng']);random.setstate(state['python_rng'])
@@ -201,6 +254,10 @@ def main(argv=None):
         with torch.autocast(device_type=torch.device(args.device).type,dtype=torch.bfloat16,
                             enabled=args.device=='cuda' and torch.cuda.is_bf16_supported()):
             loss,metrics=objective(model,data.batch(batch_size,augment=True),options['loss_weights'],multiview=not args.no_consistency)
+            if pairs is not None:
+                extra = pairs.objective(model, max(1, batch_size // 2), args.response)
+                metrics['paired_loss'] = float(extra.detach())
+                loss = loss + extra
         if not torch.isfinite(loss):raise FloatingPointError('nonfinite loss')
         loss.backward();torch.nn.utils.clip_grad_norm_(model.parameters(),5.);optimizer.step()
         if step%options['validate_every']==0 or step==args.steps:

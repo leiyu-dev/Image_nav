@@ -27,14 +27,17 @@ INDOOR_START = (-2.03043, 0.36527, 0.07290)
 class Session:
     """The viewer drives this same loop used by the headless variant."""
 
-    def __init__(self, config, case, *, seed=None, start=None, preset_goal=False):
+    def __init__(self, config, case, *, seed=None, start=None, preset_goal=False, scene=None):
         self.config = deepcopy(config)
         seed = config["gsnav"]["sampling"]["validation_seed"] if seed is None else seed
         self.seed = seed + case
-        self.scene = Scene(self.config)
+        self.scene = Scene(self.config) if scene is None else scene
         task = self.scene.tasks(seed, case + 1)[case] if start is None or preset_goal else None
         self.plant = Go2Plant(self.scene.map, task["start"] if start is None else start)
         self.navigator = TemporalNavigator(self.config, self.scene.root, self.scene.renderer)
+        if self.config['gsnav'].get('dense'):
+            from .dense import DenseRegistration
+            self.navigator.database.registration = DenseRegistration(self.scene, config=self.config)
         self.navigator.policy.seed = config["gsnav"]["inference"]["seed"] + self.seed
         self.control_period = 1. / config["rates"]["control_hz"]
         self.sensor_interval = round(config["rates"]["control_hz"] / config["rates"]["sensor_hz"])
@@ -66,6 +69,7 @@ class Session:
         self.visual_counts = dict(accepted=0, no_match=0, rejected=0)
         self.visual_issue = None
         self.navigator.tracker.reset()
+        self.navigator.reset_review()
         self.navigator.follower = self.navigator.route = self.navigator.goal = None
         self.navigator.subgoal_rgb = None
         self.step_index = 0
@@ -120,6 +124,19 @@ class Session:
         self.capture()
         try:
             estimate = self.navigator.database.localize_frame(self.frame)
+            if self.navigator.recovery and self.navigator.recovery.initial(self.frame, estimate):
+                self.status, self.reason = 'running', None
+                return
+            if not self.navigator.recovery and self.navigator.review and getattr(estimate, 'position_sigma_m', 0.) > .5:
+                atlas = self.navigator.database.atlas
+                try:
+                    expanded = atlas.localize(self.frame.rgb, self.frame.K, candidates=12,
+                                              depth_m=self.frame.depth_m, valid=self.frame.valid)
+                    if expanded.photometric_mae < estimate.photometric_mae:
+                        estimate = expanded
+                        self.navigator.events['expanded'] += 1
+                except ValueError:
+                    pass
         except ValueError:
             self.visual_counts["no_match"] += 1
             self.visual_issue = "图像未匹配"
@@ -163,13 +180,19 @@ class Session:
         if self.status == "running":
             if self.step_index and self.step_index % self.sensor_interval == 0:
                 self.capture()
-            if self.step_index and self.step_index % self.visual_interval == 0:
+            recovery = self.navigator.recovery
+            self.navigator.applied = self.command.copy()
+            if self.step_index and self.step_index % self.visual_interval == 0 and not (recovery and recovery.phase):
                 prior = self.navigator.tracker.matrix() @ self.scene.mount
                 try:
                     estimate = self.navigator.database.localize_frame(self.frame, prior=prior)
+                    if recovery:
+                        recovery.misses = 0
                     delay = math.ceil(self.config["simulation"]["visual_delay_s"] / self.control_period)
                     self.pending = (self.step_index+delay, self.frame, estimate)
                 except ValueError:
+                    if recovery:
+                        recovery.misses += 1
                     self.visual_counts["no_match"] += 1
                     self.visual_issue = "图像未匹配"
             if self.pending is not None and self.step_index >= self.pending[0]:
@@ -177,11 +200,20 @@ class Session:
                 self.apply_visual(frame, estimate)
                 self.pending = None
             try:
-                reference = self.navigator.reference()
+                if recovery and recovery.requested(self.frame):
+                    self.pending = None
+                    recovery.request(self.frame)
+                if recovery and recovery.phase:
+                    initializing = self.navigator.tracker.x is None
+                    reference = recovery.step(self.frame)
+                    if initializing and self.navigator.tracker.x is not None:
+                        self.visual_counts['accepted'] += 1
+                else:
+                    reference = self.navigator.reference()
             except ValueError as error:
                 self.finish("failed", str(error))
                 return
-            if self.navigator.follower.completed:
+            if self.navigator.follower is not None and self.navigator.follower.completed:
                 self.stop()
                 self.status = "braking"
                 self.braking_ticks = round(1. / self.control_period)
@@ -202,6 +234,10 @@ class Session:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--checkpoint", type=Path, help="use a separate temporal policy checkpoint")
+    parser.add_argument("--review", action="store_true", help="enable two-frame verification and stop checks")
+    parser.add_argument("--dense", action="store_true", help="use multiscale image registration for goal and start")
+    parser.add_argument("--long", action="store_true", help="sample 5–8 m preset routes")
     parser.add_argument("--case", type=int, default=0, help="preset task index")
     parser.add_argument("--seed", type=int, help="task sampling seed")
     parser.add_argument("--goal", type=Path, help="goal photo, optionally with a .camera.json sidecar")
@@ -211,6 +247,14 @@ def main(argv=None):
     if args.case < 0:
         parser.error("case must be nonnegative")
     config = load_config(args.config)
+    if args.checkpoint:
+        config["local_policy"]["checkpoint"] = str(args.checkpoint.resolve())
+    if args.review:
+        config["gsnav"]["review"] = True
+    if args.dense:
+        config["gsnav"]["dense"] = True
+    if args.long:
+        config["gsnav"]["sampling"].update(minimum_route_m=5., maximum_route_m=8.)
     if config["local_policy"]["backend"] != "temporal":
         parser.error("a temporal image-navigation checkpoint is required")
     if not args.headless:
@@ -223,7 +267,7 @@ def main(argv=None):
     print("正在加载 Unitree Go2、3DGS 场景和导航权重…", flush=True)
     preset_goal = args.goal is None and (args.headless or args.start)
     start = None
-    if not args.headless and not args.start and args.case == 0 and args.config.resolve() == DEFAULT_CONFIG:
+    if not args.headless and not args.start and not args.long and args.case == 0 and args.config.resolve() == DEFAULT_CONFIG:
         start = INDOOR_START
     session = Session(config, args.case, seed=args.seed, start=start, preset_goal=preset_goal)
     if args.goal:
@@ -233,17 +277,22 @@ def main(argv=None):
         try:
             session.begin()
             while session.status in ("running", "braking"):
+                if (args.long or config['gsnav'].get('review')) and session.step_index * session.control_period >= 60:
+                    session.finish("timeout", "sim_time_limit")
+                    break
                 session.tick()
         except ValueError as error:
             session.finish("failed",str(error))
         estimated, actual = session.goal_distances
         status = session.status
         reason = session.reason
-        if status == "reached" and actual > session.navigator.stopping_radius:
+        labelled = session.goal_marker is not None
+        if labelled and status == "reached" and actual > session.navigator.stopping_radius:
             status, reason = "failed", "estimated_arrival_outside_goal"
         print(json.dumps(dict(status=status, reason=reason, controller_status=session.status,
             elapsed_s=session.step_index*session.control_period,
-            estimated_remaining_m=estimated, actual_remaining_m=actual, visual=session.visual_counts,
+            estimated_remaining_m=estimated, actual_remaining_m=actual if labelled else None,
+            projection_m=None if labelled else actual, visual=session.visual_counts,
             contact=session.plant.contact, fallen=session.plant.fallen), ensure_ascii=False), flush=True)
         return 0 if status == "reached" else 1
     from .live_view import run

@@ -36,6 +36,8 @@ class RenderPose:
     position_sigma_m: float=.15
     yaw_sigma_rad: float=.10
     depth_relative_mae: object=None
+    alternatives: tuple=()
+    score_margin: float=float('inf')
 
 
 class GaussianAtlas:
@@ -144,8 +146,14 @@ class HybridDatabase:
         self.tracking_candidates=tracking_candidates
         self.extended_refinement_candidates=extended_refinement_candidates
         self.refine_goal=refine_goal
+        self.registration = None
 
     def localize_goal(self,rgb,K):
+        if self.registration is not None:
+            try:
+                return self.registration.register(rgb, K)
+            except ValueError:
+                pass
         estimate=self.localize(rgb,K)
         if not self.refine_goal or isinstance(estimate,RenderPose):return estimate
         try:
@@ -154,6 +162,11 @@ class HybridDatabase:
         except ValueError:
             return estimate
     def localize_frame(self,frame,*,prior=None):
+        if self.registration is not None and prior is None:
+            try:
+                return self.registration.register(frame.rgb, frame.K, frame)
+            except ValueError:
+                pass
         if self.atlas.config['gsnav']['localization'].get('rgbd_alignment',False):
             return self.localize(frame.rgb,frame.K,prior=prior,depth_m=frame.depth_m,valid=frame.valid)
         return self.localize(frame.rgb,frame.K,prior=prior)

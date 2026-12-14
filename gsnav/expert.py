@@ -22,6 +22,10 @@ class MPCExpert:
         distance = np.linalg.norm(p[:2]-target)
         if distance < self.options['arrival_radius_m']:
             return (np.zeros(2),0,np.zeros(len(self.actions),np.float32),False) if return_distribution else (np.zeros(2),0)
+        states, collisions, clearance_cost = self.rollout(p)
+        return self.score(target, states, collisions, clearance_cost, forward_allowed, return_distribution)
+
+    def rollout(self, p):
         duration = self.options['horizon_s']; dt = self.options['step_s']
         states = np.broadcast_to(p, (len(self.actions), 3)).copy()
         collisions = np.zeros(len(states)); clearance_cost = np.zeros(len(states))
@@ -42,6 +46,10 @@ class MPCExpert:
             center = self.map.cells(states[:, :2]).clip([0, 0], np.array(self.map.free.shape)-1)
             clearance = self.map.clearance[tuple(center.T)]
             clearance_cost += 1./np.maximum(clearance, .1)**2
+        return states, collisions, clearance_cost
+
+    def score(self, target, states, collisions, clearance_cost, forward_allowed, return_distribution):
+        dt = self.options['step_s']
         delta = target-states[:, :2]
         heading = wrap(np.arctan2(delta[:, 1], delta[:, 0])-states[:, 2])
         weights = self.options['costs']

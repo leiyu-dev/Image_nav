@@ -1,0 +1,13 @@
+{
+  "preset": "final",
+  "checkpoint": "../assets/gsnav/paired_policy.pt",
+  "sampling": {"minimum_route_m": 5.0, "maximum_route_m": 8.0},
+  "gsnav": {
+    "dense": true,
+    "review": true,
+    "multiscale": true,
+    "adaptive_odometry": true,
+    "closed_loop": true,
+    "recovery": {"misses": 4, "budget": 2, "interval_s": 5.0}
+  }
+}

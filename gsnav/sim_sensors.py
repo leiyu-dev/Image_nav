@@ -28,7 +28,7 @@ class FieldSensors:
         # recordings have no independent ground-truth pose.
         noise = self.rng.normal(0., [self.profile["odometry_noise_xy_m"]]*2
                                 + [self.profile["odometry_noise_yaw_rad"]])
-        self.odometry = self.odometry @ pose(.86*dx+noise[0], dy+noise[1],
+        self.odometry = self.odometry @ pose(self.profile.get('forward_gain', .86)*dx+noise[0], dy+noise[1],
                                             yaw+np.deg2rad(1.)*distance+noise[2], z=0.)
         self.previous = np.asarray(body_xyyaw).copy()
         odometry = self.odometry @ inverse(pose(*body_xyyaw, z=0.)) @ base

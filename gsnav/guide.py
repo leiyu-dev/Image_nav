@@ -14,9 +14,12 @@ def along(route, distance):
     return target
 
 
-def rank_actions(pose_xyyaw, target, velocities, probabilities, *, horizon_s, weight):
+def rank_actions(pose_xyyaw, target, velocities, probabilities, *, horizon_s, weight, adaptive=False):
     """Reweight visual action proposals using progress to the external subgoal."""
     v, w = np.asarray(velocities).T
+    remaining = np.linalg.norm(target - pose_xyyaw[:2])
+    if adaptive and remaining < .55:
+        horizon_s = np.clip(remaining / max(v.max(), .01), .25, horizon_s)
     turn = w*horizon_s
     midpoint = pose_xyyaw[2]+.5*turn
     travel = v*horizon_s*np.sinc(turn/(2.*np.pi))
@@ -50,6 +53,16 @@ class VisualGuide:
         route = self.planner.path(p, final_xy)
         target = along(route, options['lookahead_m'])
         start = route[0]
+        if self.config['gsnav'].get('closed_loop'):
+            # A long chord can cut across the inside of a bend. Prefer the
+            # clearance-aware path's shorter chords when that risk is high.
+            choices = [target, along(route, .65), along(route, .45)]
+            costs = []
+            for candidate in choices:
+                centers = np.linspace(start, candidate, 15)[4:]
+                clearance = self.map.clearance[tuple(self.map.cells(centers).T)]
+                costs.append(5. * max(0., .55 - clearance.min()) - np.linalg.norm(candidate-start))
+            target = choices[np.argmin(costs)]
         if not (self.map.line_clear(start, target) or self.planner.footprint_line_clear(start, target)):
             candidates = [q for q in route if np.linalg.norm(q-start) <= options['lookahead_m']]
             visible = [q for q in candidates if self.map.line_clear(start, q)]

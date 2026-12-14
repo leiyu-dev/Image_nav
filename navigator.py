@@ -18,12 +18,53 @@ class ImageGoal:
 
 class PoseTracker:
     """SE(2) EKF: onboard odometry predicts, verified image poses correct."""
-    def __init__(self,T_base_camera):
+    def __init__(self,T_base_camera,adaptive=False):
         self.T_base_camera=np.asarray(T_base_camera)
-        self.x=self.P=self.last_odometry=None
+        self.adaptive = adaptive
+        self.reset()
         self.epoch=None
 
-    def reset(self):self.x=self.P=self.last_odometry=None
+    def reset(self):
+        self.x=self.P=self.last_odometry=None
+        self.anchor = None
+        self.scale, self.bias = 1., 0.
+        self.updates = 0
+        self.last_nis = None
+
+    def calibrate(self, estimate, odometry):
+        if not self.adaptive:
+            return
+        visual = estimate.T_navigation_camera @ inverse(self.T_base_camera)
+        current = visual, odometry
+        if self.anchor is None:
+            self.anchor = current
+            return
+        previous, reference = self.anchor
+        movement = inverse(reference) @ odometry
+        distance = movement[0, 3]
+        rotation = math.atan2(movement[1, 0], movement[0, 0])
+        if abs(rotation) > .45 or abs(movement[1, 3]) > .25:
+            self.anchor = current
+            return
+        if distance < .5:
+            return
+        self.anchor = current
+        observed = inverse(previous) @ visual
+        ratio = observed[0, 3] / distance
+        drift = wrap(rotation - math.atan2(observed[1, 0], observed[0, 0])) / distance
+        if not (.65 <= ratio <= 1.55 and abs(drift) < .16):
+            return
+        rate = max(.18, .75 / (1 + self.updates * .5))
+        self.scale = float(np.clip(self.scale + rate*np.clip(ratio-self.scale, -.24, .24), .8, 1.3))
+        self.bias = float(np.clip(self.bias + rate*np.clip(drift-self.bias, -.03, .03), -.05, .05))
+        self.updates += 1
+
+    def increment(self, start, end):
+        delta = inverse(start) @ end
+        if self.adaptive:
+            delta[:3,:3] = pose(0., 0., -self.bias * np.linalg.norm(delta[:2,3]), z=0.)[:3,:3] @ delta[:3,:3]
+            delta[0,3] *= self.scale
+        return delta
 
     def predict(self,T_odometry_base,epoch):
         odom=np.asarray(T_odometry_base,float)
@@ -31,7 +72,7 @@ class PoseTracker:
             self.reset();self.epoch=epoch
         if self.x is None:
             self.last_odometry=odom.copy();return None
-        delta=inverse(self.last_odometry)@odom
+        delta=self.increment(self.last_odometry, odom)
         dx,dy=delta[:2,3];yaw=self.x[2];c,s=math.cos(yaw),math.sin(yaw)
         self.x[:2]+=[c*dx-s*dy,s*dx+c*dy]
         self.x[2]=float(wrap(yaw+math.atan2(delta[1,0],delta[0,0])))
@@ -45,7 +86,7 @@ class PoseTracker:
         base=estimate.T_navigation_camera@inverse(self.T_base_camera)
         # Image matching may finish after newer odometry has arrived. Bring
         # its measured map pose forward; NEVER rewind the live odometry state.
-        base=base@inverse(T_odometry_base)@self.last_odometry
+        base=base@self.increment(T_odometry_base, self.last_odometry)
         return np.r_[base[:2,3],math.atan2(base[1,0],base[0,0])]
 
     @staticmethod
@@ -60,11 +101,15 @@ class PoseTracker:
         measurement=self.measurement(estimate,T_odometry_base)
         R=self.measurement_covariance(estimate)
         if self.x is None:
+            self.calibrate(estimate, T_odometry_base)
             self.x=measurement;self.P=R.copy();return True
         error=measurement-self.x;error[2]=float(wrap(error[2]))
         S=self.P+R
         # Standard 99% chi-square innovation test (3 degrees of freedom).
-        if error@np.linalg.solve(S,error)>11.345:return False
+        self.last_nis = float(error@np.linalg.solve(S,error))
+        if self.last_nis>11.345:return False
+        if self.last_nis < 6. and getattr(estimate, 'inliers', 0) >= 20:
+            self.calibrate(estimate, T_odometry_base)
         gain=np.linalg.solve(S.T,self.P.T).T
         self.x+=gain@error;self.x[2]=float(wrap(self.x[2]))
         I=np.eye(3)-gain;self.P=I@self.P@I.T+gain@R@gain.T

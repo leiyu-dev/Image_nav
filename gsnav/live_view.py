@@ -11,6 +11,23 @@ from ..goal import load_goal
 from .scene_view import SceneView
 
 
+def diagnostics(nav):
+    review = nav.review
+    if review is None:
+        return ""
+    mode = getattr(nav.recovery, "phase", None) or review.state
+    label = {"TRACK": "普通跟踪", "HOLD": "临停", "REFINE": "RGB-D 精配准", "SHIELD": "护盾干预",
+             "INIT_VERIFY": "启动复核", "INIT_TURN": "主动转向", "INIT_SETTLE": "等待停稳",
+             "RECOVER_HOLD": "失跟制动", "RECOVER_VERIFY": "全局重定位"}.get(mode, "")
+    if review.source is not None:
+        label += f" 双假设复核 q={2-review.votes}"
+    scores = "无" if not review.scores else " / ".join(f"{v:.3f}" for v in review.scores)
+    e = review.events
+    return (f"\n{mode} {label}    sᵥ={nav.tracker.scale:.3f}    最近 A/B 误差 {scores}"
+            f"\n复核 {e['reviews']}    切换 {e['switch_accepted']+e['switch_rejected']}    临停 {e['holds']}"
+            f"    恢复 {e['recover']}/{e['attempts']}    干预 {e['shield']}")
+
+
 class Application:
     def __init__(self, root, session):
         self.root, self.session = root, session
@@ -84,6 +101,8 @@ class Application:
         ttk.Label(panel, textvariable=self.metrics, wraplength=450).pack(anchor="w")
         ttk.Label(panel, textvariable=self.notice, wraplength=450, foreground="#933b26").pack(anchor="w", pady=(5, 0))
         ttk.Label(panel, text="蓝线为实际轨迹，橙线为规划路线，绿点为当前子目标。").pack(anchor="w", pady=(8, 0))
+        if session.navigator.review:
+            ttk.Label(panel, text="青色 A 主估计    品红 B 候选    黄色切换点    红圈到达范围").pack(anchor="w")
         root.bind("<space>", lambda _: self.pause() if session.status == "running" else self.start())
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.draw()
@@ -173,10 +192,27 @@ class Application:
             self.map.create_oval(x-radius, y-radius, x+radius, y+radius, fill=color, outline="", tags="live")
         line(s.navigator.route, "#e39c22")
         line(s.trace, "#2478e0")
-        dot(target, "#e44b46", 5)
+        if target is not None:
+            x, y = self.world_to_pixel(target)
+            r = s.navigator.stopping_radius * self.map_scale / s.scene.map.config.resolution_m
+            self.map.create_oval(x-r, y-r, x+r, y+r, dash=(3, 2), outline="#dc2626", width=2, tags="live")
+        dot(target, "#e44b46", 3)
         if s.navigator.subgoal_rgb is not None:
             dot(s.navigator.guide.target, "#02a977", 4)
         dot(s.plant.xyyaw, "#2478e0", 6)
+        review = s.navigator.review
+        if review:
+            for _, _, new in review.changes:
+                dot(new, "#ffcf29", 3)
+            main, other = s.navigator.tracker.x, review.shadow
+            if main is not None and other is not None:
+                self.map.create_line(*self.world_to_pixel(main), *self.world_to_pixel(other),
+                                     fill="#ab1672", dash=(2, 2), tags="live")
+            for state, color, length in ((other, "#dd1688", 26), (main, "#009da9", 17)):
+                if state is not None:
+                    x, y = self.world_to_pixel(state)
+                    self.map.create_line(x, y, x+length*np.cos(state[2]), y-length*np.sin(state[2]),
+                                         arrow=tk.LAST, width=3, fill=color, tags="live")
         for key, rgb in (("goal", s.goal_rgb), ("rgb", s.frame.rgb), ("subgoal", s.navigator.subgoal_rgb)):
             if key in self.preview_rgb and self.preview_rgb[key] is rgb:
                 continue
@@ -189,17 +225,20 @@ class Application:
                       braking="到达目标附近，停车中", reached="到达目标附近并停车", failed="任务中止")
         estimated, actual = s.goal_distances
         status = labels[s.status]
-        if s.status == "reached" and actual > s.navigator.stopping_radius:
+        if s.status == "reached" and s.goal_marker is None:
+            status = "控制器已停车，外部照片无拍摄点真值"
+        elif s.status == "reached" and actual > s.navigator.stopping_radius:
             status = "定位认为已到达，实际位置偏离目标"
         issue = s.reason or s.visual_issue
         self.status.set(status + (f" · {issue}" if issue else ""))
         vx, wz = s.command
-        distances = "" if estimated is None else f"\n目标剩余　估计 {estimated:.2f} m / 实际 {actual:.2f} m"
+        metric = "实际" if s.goal_marker is not None else "到投影点"
+        distances = "" if estimated is None else f"\n目标剩余　估计到投影点 {estimated:.2f} m / {metric} {actual:.2f} m"
         counts = s.visual_counts
         visual = f"\n视觉定位　接受 {counts['accepted']} / 未匹配 {counts['no_match']} / 拒绝 {counts['rejected']}"
         self.metrics.set(
             f"仿真 {s.step_index*s.control_period:.1f} s　速度指令 {vx:.2f} m/s / {wz:.2f} rad/s"
-            + distances + visual)
+            + distances + visual + diagnostics(s.navigator))
         self.draw_pending = False
 
     def tick(self):

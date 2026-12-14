@@ -11,6 +11,12 @@ NAVIGATION_POLICY=Path(__file__).resolve().parent/'assets/gsnav/policy.pt'
 
 def load_config(path=DEFAULT_CONFIG):
     path=Path(path).resolve();data=json.loads(path.read_text())
+    if data.get('preset') == 'final':
+        config = load_config(DEFAULT_CONFIG)
+        config['gsnav'].update(data['gsnav'])
+        config['gsnav']['sampling'].update(data['sampling'])
+        config['local_policy']['checkpoint'] = str((path.parent/data['checkpoint']).resolve())
+        return config
     data['map']['ply']=str((path.parent/data['map']['ply']).resolve())
     data['prepared']=str((path.parent/data['prepared']).resolve())
     decision=data.get('decision',{'backend':'static'})

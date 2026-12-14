@@ -1,5 +1,28 @@
 # Go2 3DGS Image-Goal Navigation
 
+## 课程作业最终版
+
+从 [技术报告](docs/Go2%203DGS%20长距离图像目标导航改进技术报告.md) 阅读算法、消融与局限。[并排演示](docs/final/go2-22101-5.mp4) 使用同一起点和目标照片。[逐例成绩](docs/final/results.jsonl) 和 [统计表](docs/final/summary.json) 可直接核对。环境准备见 [复现教程](docs/复现教程.md)，前两轮方案及实验见 [阶段归档](docs/archive/)。
+
+可在浏览器打开[离线报告](docs/report.html)。80 条标准路线中，A4 成功 74 次，最终版成功 70 次。若同时要求全程无障碍接触，则分别成功 54 和 61 次。
+
+在项目根目录执行以下命令。同一 seed 和 case 的三个版本使用相同的 5–8 m 路线。最终版使用独立配置和已有的成对训练权重。首次构建密集索引会花费较长时间，缓存位于 `runs/atlas/`。
+
+```bash
+# 原版
+bash scripts/run_go2_sim.sh --long --seed 22101 --case 5 --start
+# 第二阶段 A4，在 80 条标准路线中总成功数最高
+bash scripts/run_go2_sim.sh --long --review --dense --checkpoint assets/gsnav/paired_policy.pt --seed 22101 --case 5 --start
+# 最终版，观察启动消歧
+bash scripts/run_go2_sim.sh --config config/final.json --seed 22101 --case 5 --start
+# 无窗口验证末端微调
+bash scripts/run_go2_sim.sh --config config/final.json --seed 22101 --case 0 --headless
+# 测试
+bash scripts/python.sh -m unittest discover -s tests -q
+```
+
+判分需同时满足控制器完成停车和真实终距不超过 0.22 m。外部照片没有拍摄位置标签，只能检查到估计投影点的距离。下文保留原工程说明和默认配置。
+
 ## Overview
 
 This project implements image-goal navigation for a Unitree Go2 quadruped using a prebuilt **3D Gaussian Splatting (3DGS) map**. Given a goal photo of a single-floor indoor scene, the robot estimates its pose from live RGB-D observations and odometry, then combines global route planning with a learned local policy to reach the vicinity of the photo's capture location.
